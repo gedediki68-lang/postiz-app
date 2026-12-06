@@ -35,6 +35,7 @@ import {
   EncryptionService,
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
+import { AuthService } from '@gitroom/helpers/auth/auth.service';
 
 dayjs.extend(utc);
 
@@ -866,6 +867,173 @@ export class IntegrationService {
       if (!allowMultiple) {
         await ioRedis.set(`singlePage:${state}`, '1', 'EX', 3600);
       }
+
+      return { url };
+    } catch (err) {
+      throw new HttpException(
+        'Failed to generate auth URL',
+        HttpStatus.INTERNAL_SERVER_ERROR
+      );
+    }
+  }
+
+  // A channel connected without a browser coming back from the platform (the
+  // Telegram bot): the same steps as POST /integrations/social-connect for a
+  // new connect of a provider authenticated on the server. The code is the
+  // base64 JSON of the custom fields, or what the provider pairs with the code
+  // verifier (Telegram)
+  async connectChannel(
+    org: Organization,
+    integration: string,
+    code: string,
+    codeVerifier: string,
+    timezone: number,
+    canAddChannel: () => Promise<boolean>
+  ) {
+    if (
+      !this._integrationManager
+        .getAllowedSocialsIntegrations()
+        .includes(integration)
+    ) {
+      throw new HttpException(
+        'Integration not allowed',
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    const provider = this._integrationManager.getSocialIntegration(integration);
+    const auth = await provider
+      .authenticate({
+        code,
+        codeVerifier: provider.customFields ? 'none' : codeVerifier,
+      })
+      .catch((err) => {
+        if (err instanceof NotEnoughScopes) {
+          return err.message;
+        }
+
+        console.log(`Authentication failed for ${integration}:`, err);
+        return 'Authentication failed';
+      });
+
+    if (typeof auth === 'string' || auth.error) {
+      throw new HttpException(
+        typeof auth === 'string' ? auth : auth.error,
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    if (!auth.id) {
+      throw new HttpException('Invalid API key', HttpStatus.BAD_REQUEST);
+    }
+
+    if (
+      process.env.STRIPE_PUBLISHABLE_KEY &&
+      org.isTrailing &&
+      (await this.checkPreviousConnections(org.id, String(auth.id)))
+    ) {
+      throw new HttpException(
+        `This channel was previously connected to another Postiz account, to connect it during your trial end the trial first in ${process.env.FRONTEND_URL}/billing`,
+        HttpStatus.PRECONDITION_FAILED
+      );
+    }
+
+    await this.migrateIntegrationOnConnect(org.id, integration, {
+      id: String(auth.id),
+      username: auth.username,
+    });
+
+    if (
+      !(await this.getIntegrationByInternalId(org.id, String(auth.id))) &&
+      !(await canAddChannel())
+    ) {
+      throw new HttpException(
+        'This Postiz workspace reached the channel limit of its plan, it has to be upgraded before another channel can be added',
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    const name =
+      auth.name ||
+      (auth.username
+        ? auth.username.split('.')[0] ?? auth.username
+        : `Channel_${String(auth.id).slice(0, 8)}`);
+
+    const channel = await this.createOrUpdateIntegration(
+      auth.additionalSettings,
+      !!provider.oneTimeToken,
+      org.id,
+      name.trim(),
+      auth.picture,
+      'social',
+      String(auth.id),
+      integration,
+      auth.accessToken,
+      auth.refreshToken,
+      auth.expiresIn,
+      auth.username,
+      provider.isBetweenSteps,
+      undefined,
+      timezone,
+      provider.customFields
+        ? AuthService.fixedEncryption(Buffer.from(code, 'base64').toString())
+        : undefined,
+      provider.oneTimeToken ? String(auth.id) : undefined
+    );
+
+    if (auth.scopes) {
+      await this.saveScopes(org.id, channel.id, auth.scopes).catch(() => {});
+    }
+
+    this._refreshIntegrationService
+      .startRefreshWorkflow(org.id, channel.id, provider)
+      .catch((err) => {
+        console.log(err);
+      });
+
+    return {
+      id: channel.id,
+      name: channel.customName || channel.name,
+      inBetweenSteps: channel.inBetweenSteps,
+    };
+  }
+
+  // The platform's sign-in page that reconnects a channel, the URL the
+  // dashboard is sent to by GET /integrations/social/:integration?refresh=
+  // (the Telegram bot sends it to the person). Only for providers that
+  // connect with a redirect
+  async createRefreshUrl(org: string, id: string) {
+    const integration = await this._integrationRepository.getIntegrationById(
+      org,
+      id
+    );
+    if (!integration || integration.deletedAt) {
+      throw new HttpException('Integration not found', HttpStatus.NOT_FOUND);
+    }
+
+    const provider = this._integrationManager.getSocialIntegration(
+      this._integrationManager.getMigrationTarget(
+        integration.providerIdentifier
+      ) || integration.providerIdentifier
+    );
+    if (
+      provider.externalUrl ||
+      provider.customFields ||
+      provider.isWeb3 ||
+      provider.isChromeExtension
+    ) {
+      throw new HttpException(
+        'This channel cannot be reconnected with a link',
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    try {
+      const { codeVerifier, state, url } = await provider.generateAuthUrl();
+
+      await ioRedis.set(`refresh:${state}`, integration.internalId, 'EX', 3600);
+      await ioRedis.set(`organization:${state}`, org, 'EX', 3600);
+      await ioRedis.set(`login:${state}`, codeVerifier, 'EX', 3600);
 
       return { url };
     } catch (err) {

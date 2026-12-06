@@ -18,7 +18,9 @@ import { TypedSearchAttributes } from '@temporalio/common';
 import { organizationId } from '@gitroom/nestjs-libraries/temporal/temporal.search.attribute';
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
 import { MediaProcessorJob } from '@gitroom/nestjs-libraries/upload/media.processor.interface';
-import { extname } from 'path';
+import { extname, resolve, sep } from 'path';
+import { readFile, stat } from 'fs/promises';
+import { Readable } from 'stream';
 import { randomBytes } from 'crypto';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
@@ -159,9 +161,18 @@ export class MediaService {
       throw new BadRequestException('File is too large.');
     }
 
+    return this.uploadFromStream(org, response.body, declaredSize, adjust);
+  }
+
+  async uploadFromStream(
+    org: string,
+    stream: ReadableStream,
+    declaredSize = 0,
+    adjust?: boolean
+  ) {
     const uploaded = await uploadStreamToStorage(
       this.storage,
-      response.body,
+      stream,
       declaredSize
     );
     return adjust
@@ -684,5 +695,65 @@ export class MediaService {
     }
 
     return functionToCall(body);
+  }
+
+  // The bytes of a stored file, for a client that can't fetch its url (a
+  // local upload is only served through FRONTEND_URL): read from the upload
+  // directory on local storage, downloaded otherwise. Null when the file is
+  // missing or larger than maxSize, which is never loaded into memory
+  async readMediaFile(path: string, maxSize: number): Promise<Buffer | null> {
+    const publicPrefix = process.env.FRONTEND_URL + '/uploads';
+    const local =
+      (process.env.STORAGE_PROVIDER || 'local') === 'local' &&
+      path.startsWith(publicPrefix + '/');
+    if (local || !/^https?:\/\//.test(path)) {
+      // only a file inside the upload directory is ever read, the same check
+      // LocalStorage.removeFile makes
+      const base = resolve(String(process.env.UPLOAD_DIRECTORY));
+      const filePath = resolve(
+        base + (local ? path.slice(publicPrefix.length) : path)
+      );
+      if (!filePath.startsWith(base + sep)) {
+        return null;
+      }
+
+      try {
+        return (await stat(filePath)).size <= maxSize
+          ? await readFile(filePath)
+          : null;
+      } catch (err) {
+        return null;
+      }
+    }
+
+    try {
+      const response = await fetch(path, {
+        // @ts-ignore — undici option, not in lib.dom fetch types
+        dispatcher: getSsrfSafeDispatcher(),
+        signal: AbortSignal.timeout(120000),
+      });
+      if (
+        !response.ok ||
+        !response.body ||
+        Number(response.headers.get('content-length')) > maxSize
+      ) {
+        await response.body?.cancel();
+        return null;
+      }
+
+      // Content-Length may be absent or wrong, so the size is counted as well
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of Readable.fromWeb(response.body as any)) {
+        size += chunk.length;
+        if (size > maxSize) {
+          return null;
+        }
+        chunks.push(chunk);
+      }
+      return Buffer.concat(chunks);
+    } catch (err) {
+      return null;
+    }
   }
 }

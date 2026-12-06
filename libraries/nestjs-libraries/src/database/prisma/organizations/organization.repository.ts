@@ -631,6 +631,28 @@ export class OrganizationRepository {
     });
   }
 
+  getTeamMembers(orgId: string) {
+    return this._userOrg.model.userOrganization.findMany({
+      where: {
+        organizationId: orgId,
+      },
+      orderBy: {
+        createdAt: 'asc',
+      },
+      select: {
+        id: true,
+        role: true,
+        disabled: true,
+        user: {
+          select: {
+            id: true,
+            email: true,
+          },
+        },
+      },
+    });
+  }
+
   getAllUsersOrgs(orgId: string) {
     return this._organization.model.organization.findUnique({
       where: {

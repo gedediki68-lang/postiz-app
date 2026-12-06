@@ -1,7 +1,14 @@
 import { FC } from 'react';
 import clsx from 'clsx';
 
-type CreationMethod = 'UNKNOWN' | 'WEB' | 'API' | 'MCP' | 'AUTOPOST' | 'CLI';
+type CreationMethod =
+  | 'UNKNOWN'
+  | 'WEB'
+  | 'API'
+  | 'MCP'
+  | 'AUTOPOST'
+  | 'CLI'
+  | 'TELEGRAM';
 
 interface Props {
   creationMethod?: CreationMethod | string | null;
@@ -38,6 +45,7 @@ export const CreationMethodBadge: FC<Props> = ({
         creationMethod === 'MCP' && 'bg-[#9333ea]',
         creationMethod === 'AUTOPOST' && 'bg-[#d97706]',
         creationMethod === 'CLI' && 'bg-[#0f766e]',
+        creationMethod === 'TELEGRAM' && 'bg-[#229ed9]',
         className
       )}
       style={ringColor ? { boxShadow: `0 0 0 2px ${ringColor}` } : undefined}

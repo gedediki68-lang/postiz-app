@@ -47,6 +47,7 @@ model Organization {
   webhooks            Webhooks[]
   oauthApp            OAuthApp[]
   oauthAuthorizations OAuthAuthorization[]
+  telegramBotLinks    TelegramBotLink[]
 
   @@index([apiKey])
   @@index([streakSince])
@@ -120,6 +121,7 @@ model User {
   sendFailureEmails     Boolean              @default(true)
   sendStreakEmails      Boolean              @default(true)
   oauthAuthorizations   OAuthAuthorization[]
+  telegramBotLinks      TelegramBotLink[]
 
   @@unique([email, providerName])
   @@index([providerId, providerName])
@@ -1851,6 +1853,25 @@ model OAuthSelfHostedAuthorization {
   @@index([oauthAppId])
 }
 
+model TelegramBotLink {
+  id             String       @id @default(uuid())
+  organizationId String
+  userId         String
+  chatId         String       @unique
+  name           String?
+  username       String?
+  notifications  Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  deletedAt      DateTime?
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  user           User         @relation(fields: [userId], references: [id])
+
+  @@index([organizationId])
+  @@index([userId])
+  @@index([deletedAt])
+}
+
 enum OrderStatus {
   PENDING
   ACCEPTED
@@ -1911,6 +1932,7 @@ enum CreationMethod {
   API
   AUTOPOST
   CLI
+  TELEGRAM
 }
 
 enum AutomationRunStatus {
