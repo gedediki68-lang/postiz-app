@@ -4,6 +4,7 @@ import { Readable } from 'stream';
 import { chunk } from 'lodash';
 import mime from 'mime-types';
 import { telegramBotClient } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.client';
+import { translateError } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.errors';
 import {
   TelegramBotCommandInterface,
   TelegramBotContext,
@@ -15,6 +16,8 @@ import { TelegramBotService } from '@gitroom/nestjs-libraries/database/prisma/te
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 
 const PAGE_SIZE = 9;
+const TELEGRAM_FILE_LIMIT = 20 * 1024 * 1024;
+const ALT_TEXT_LIMIT = 1000;
 
 @Injectable()
 export class MediaCommand implements TelegramBotCommandInterface {
@@ -26,7 +29,7 @@ export class MediaCommand implements TelegramBotCommandInterface {
   description = 'Lihat galeri media kamu';
 
   async run(context: TelegramBotContext, text: string) {
-    const search = text.replace(/\s+/g, ' ').slice(0, 100);
+    const search = text.replace(/\s+/g, ' ').trim().slice(0, 100);
     const { text: list, reply_markup } = await this.list(context, 0, search);
     const { message_id } = await telegramBotClient.sendMessage(
       context.chatId,
@@ -44,24 +47,39 @@ export class MediaCommand implements TelegramBotCommandInterface {
     message: TelegramBot.Message,
     state: Record<string, any>
   ) {
+    if (state.action === 'alt') {
+      return this.altInput(context, message, state);
+    }
+
     const file =
       message.photo?.at(-1) ||
       message.video ||
       message.animation ||
       message.document;
     if (!file) {
+      const unsupported = message.sticker
+        ? 'Stiker'
+        : message.voice
+        ? 'Pesan suara'
+        : message.audio
+        ? 'File audio'
+        : message.video_note
+        ? 'Video bulat'
+        : '';
       await telegramBotClient.sendMessage(
         context.chatId,
-        'Kirim foto atau video untuk menyimpannya ke galeri media kamu, contoh: kirim saja satu foto dari HP kamu. Kalau sudah selesai, ketuk tombol Selesai, atau ketik /cancel untuk batal.',
+        unsupported
+          ? `${unsupported} belum bisa disimpan ke galeri media lewat bot. Kirim foto atau video biasa, contoh: pilih foto dari galeri HP kamu lalu kirim. Dokumen gambar JPG, PNG, atau WebP juga bisa. Ketuk Selesai kalau sudah, atau ketik /cancel untuk batal.`
+          : 'Kirim foto atau video untuk menyimpannya ke galeri media kamu, contoh: kirim saja satu foto dari HP kamu. Kalau sudah selesai, ketuk tombol Selesai, atau ketik /cancel untuk batal.',
         { reply_markup: this.done() }
       );
       return;
     }
 
-    if (file.file_size > 20 * 1024 * 1024) {
+    if (file.file_size >= TELEGRAM_FILE_LIMIT) {
       await telegramBotClient.sendMessage(
         context.chatId,
-        'Bot Telegram cuma bisa menerima file sampai 20 MB, jadi file ini tidak masuk. Unggah lewat dashboard Postiz di browser ya, atau kirim file lain yang lebih kecil.',
+        'Ukuran file yang bisa diterima bot Telegram harus di bawah 20 MB, jadi file ini tidak masuk. Unggah lewat dashboard Postiz di browser ya, atau kirim file lain yang lebih kecil.',
         { reply_markup: this.done() }
       );
       return;
@@ -74,13 +92,23 @@ export class MediaCommand implements TelegramBotCommandInterface {
         file.file_size
       );
     } catch (err) {
+      if (!(err instanceof HttpException)) {
+        const telegramError = this.telegramFileError(err);
+        if (telegramError) {
+          await telegramBotClient.sendMessage(context.chatId, telegramError, {
+            reply_markup: this.done(),
+          });
+          return;
+        }
+      }
+
       if (!(err instanceof HttpException) || err.getStatus() >= 500) {
         throw err;
       }
 
       await telegramBotClient.sendMessage(
         context.chatId,
-        `File ini tidak bisa ditambahkan: ${err.message}. Coba kirim file lain ya.`,
+        this.uploadError(err),
         { reply_markup: this.done() }
       );
       return;
@@ -94,6 +122,47 @@ export class MediaCommand implements TelegramBotCommandInterface {
       context.chatId,
       `Berhasil masuk ke galeri media kamu (total ${uploaded} file). Kirim foto atau video lagi, atau ketuk Selesai kalau sudah.`,
       { reply_markup: this.done() }
+    );
+  }
+
+  private async altInput(
+    context: TelegramBotContext,
+    message: TelegramBot.Message,
+    state: Record<string, any>
+  ) {
+    const alt = (message.text || '').replace(/\s+/g, ' ').trim();
+    if (!alt) {
+      await telegramBotClient.sendMessage(
+        context.chatId,
+        'Ketik teks alt sebagai pesan teks ya, contoh: Kucing oranye duduk di meja kayu sambil melihat kamera. Ketik /cancel untuk batal.'
+      );
+      return;
+    }
+
+    if (alt.length > ALT_TEXT_LIMIT) {
+      await telegramBotClient.sendMessage(
+        context.chatId,
+        `Teks alt ini terlalu panjang. Buat maksimal ${ALT_TEXT_LIMIT} karakter, contoh: Kucing oranye duduk di meja kayu sambil melihat kamera. Ketik /cancel untuk batal.`
+      );
+      return;
+    }
+
+    const media = await this.saveAlt(context, state.id, alt);
+    if (!media) {
+      await this._telegramBotService.clearInput(context.chatId);
+      await telegramBotClient.sendMessage(
+        context.chatId,
+        'File ini sudah tidak bisa diubah. Ketik /media untuk membuka galeri terbaru, lalu pilih file yang masih ada.'
+      );
+      return;
+    }
+
+    await this._telegramBotService.clearInput(context.chatId);
+    await this.finishAlt(
+      context,
+      media,
+      state,
+      'Teks alt berhasil disimpan. Sekarang teks ini akan ikut saat file dipakai di postingan.'
     );
   }
 
@@ -154,6 +223,23 @@ export class MediaCommand implements TelegramBotCommandInterface {
       return;
     }
 
+    if (action === 'altcancel') {
+      const pending = await this._telegramBotService.getInput(context.chatId);
+      if (pending?.command === this.name && pending.state?.action === 'alt') {
+        await this._telegramBotService.clearInput(context.chatId);
+      }
+      await telegramBotClient
+        .editMessageText(
+          'Pengaturan teks alt dibatalkan. Ketuk tombol Teks alt di file kamu kalau mau mengisinya.',
+          {
+            ...message,
+            reply_markup: { inline_keyboard: [] },
+          }
+        )
+        .catch(() => {});
+      return;
+    }
+
     const media = id && (await this.media(context, id));
     if (!media) {
       return 'File ini sudah tidak ada di galeri media kamu. Ketik /media untuk melihat daftar terbaru.';
@@ -161,6 +247,76 @@ export class MediaCommand implements TelegramBotCommandInterface {
 
     if (action === 'view') {
       await this.send(context, media);
+      return;
+    }
+
+    if (action === 'alt') {
+      const prompt = await telegramBotClient.sendMessage(
+        context.chatId,
+        [
+          `Ketik teks alt untuk "${this.label(media)
+            .replace(/\s+/g, ' ')
+            .slice(0, 120)}".`,
+          'Contoh: Kucing oranye duduk di meja kayu sambil melihat kamera.',
+          'Teks alt membantu orang yang memakai pembaca layar memahami isi file.',
+          ...(media.alt ? [`Teks alt saat ini: ${media.alt}`] : []),
+          `Maksimal ${ALT_TEXT_LIMIT} karakter. Ketik /cancel untuk batal.`,
+        ].join('\n'),
+        {
+          reply_markup: {
+            inline_keyboard: [
+              ...(media.alt
+                ? [
+                    [
+                      {
+                        text: '🗑 Hapus teks alt',
+                        callback_data: `${this.name}:altclear:${media.id}`,
+                      },
+                    ],
+                  ]
+                : []),
+              [
+                {
+                  text: '❌ Batal',
+                  callback_data: `${this.name}:altcancel`,
+                },
+              ],
+            ],
+          },
+        }
+      );
+      await this._telegramBotService.setInput(context.chatId, this.name, {
+        action: 'alt',
+        id: media.id,
+        mediaMessage: message.message_id,
+        prompt: prompt.message_id,
+      });
+      return;
+    }
+
+    if (action === 'altclear') {
+      const pending = await this._telegramBotService.getInput(context.chatId);
+      if (
+        pending?.command !== this.name ||
+        pending.state?.action !== 'alt' ||
+        pending.state?.id !== media.id
+      ) {
+        return 'Pengaturan teks alt ini sudah tidak aktif. Buka file-nya lagi lewat /media ya.';
+      }
+
+      const updated = await this.saveAlt(context, media.id, '');
+      if (!updated) {
+        await this._telegramBotService.clearInput(context.chatId);
+        return 'File ini sudah tidak bisa diubah. Ketik /media untuk membuka galeri terbaru.';
+      }
+
+      await this._telegramBotService.clearInput(context.chatId);
+      await this.finishAlt(
+        context,
+        updated,
+        pending.state,
+        'Teks alt berhasil dihapus. File ini tetap bisa dipakai di postingan.'
+      );
       return;
     }
 
@@ -220,6 +376,129 @@ export class MediaCommand implements TelegramBotCommandInterface {
     }
   }
 
+  private telegramFileError(err: any) {
+    const text = (
+      err instanceof Error ? err.message : String(err)
+    ).toLowerCase();
+    if (
+      text.includes('file is too big') ||
+      text.includes('file is too large')
+    ) {
+      return 'File ini terlalu besar untuk diambil bot Telegram (maksimal 20 MB). Unggah lewat dashboard Postiz di browser ya, atau kirim file lain yang lebih kecil.';
+    }
+    if (
+      text.includes('invalid file_id') ||
+      text.includes('wrong file_id') ||
+      text.includes('file not found')
+    ) {
+      return 'File ini tidak bisa diambil dari Telegram. Kirim ulang file-nya sebagai foto atau video baru ya.';
+    }
+    return null;
+  }
+
+  private uploadError(err: HttpException) {
+    const text = err.message.toLowerCase();
+    if (text.includes('too large')) {
+      return 'File ini terlalu besar. Gambar maksimal 10 MB dan file yang dikirim lewat bot Telegram maksimal 20 MB. Kecilkan file-nya atau unggah lewat dashboard Postiz, lalu coba lagi.';
+    }
+    if (text.includes('unsupported file type')) {
+      return 'Jenis file ini belum didukung. Kirim foto JPG, PNG, GIF, atau WebP, atau video MP4. Kalau kamu mengirim dokumen, pastikan isinya memang salah satu format itu.';
+    }
+    if (text.includes('failed to read file')) {
+      return 'File ini tidak bisa dibaca. Coba kirim ulang file-nya, atau unggah lewat dashboard Postiz ya.';
+    }
+    return `File ini tidak bisa ditambahkan: ${translateError(
+      err.message
+    )}. Coba kirim file lain atau unggah lewat dashboard Postiz.`;
+  }
+
+  private async saveAlt(context: TelegramBotContext, id: string, alt: string) {
+    try {
+      return await this._mediaService.saveMediaInformation(
+        context.organization.id,
+        {
+          id,
+          alt,
+          thumbnail: undefined,
+          thumbnailTimestamp: undefined,
+        }
+      );
+    } catch (err) {
+      if (
+        (err instanceof HttpException && err.getStatus() < 500) ||
+        (err as any)?.code === 'P2025'
+      ) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  private async finishAlt(
+    context: TelegramBotContext,
+    media: { id: string; originalName?: string; path: string; alt?: string },
+    state: Record<string, any>,
+    text: string
+  ) {
+    const edited = state.prompt
+      ? await telegramBotClient
+          .editMessageText(text, {
+            chat_id: context.chatId,
+            message_id: state.prompt,
+            reply_markup: { inline_keyboard: [] },
+          })
+          .then(() => true)
+          .catch(() => false)
+      : false;
+    if (!edited) {
+      await telegramBotClient.sendMessage(context.chatId, text);
+    }
+
+    if (state.mediaMessage) {
+      await this.refreshMedia(context, media, state.mediaMessage);
+    }
+  }
+
+  private async refreshMedia(
+    context: TelegramBotContext,
+    media: { id: string; originalName?: string; path: string; alt?: string },
+    messageId: number
+  ) {
+    const edited = await telegramBotClient
+      .editMessageCaption(this.caption(media), {
+        chat_id: context.chatId,
+        message_id: messageId,
+        reply_markup: this.buttons(media.id),
+      })
+      .then(() => true)
+      .catch(() => false);
+    if (edited) {
+      return;
+    }
+
+    const deleted = await telegramBotClient
+      .deleteMessage(context.chatId, messageId)
+      .then(() => true)
+      .catch(() => false);
+    if (deleted) {
+      await this.send(context, media);
+    }
+  }
+
+  private caption(media: {
+    originalName?: string;
+    path: string;
+    alt?: string;
+  }) {
+    return [this.label(media), ...(media.alt ? [`Teks alt: ${media.alt}`] : [])]
+      .join('\n')
+      .slice(0, 1024);
+  }
+
+  private escapeSearch(search: string) {
+    return search.replace(/[\\%_]/g, '\\$&');
+  }
+
   private label(media: { originalName?: string; path: string }) {
     return (
       media.originalName ||
@@ -245,6 +524,7 @@ export class MediaCommand implements TelegramBotCommandInterface {
           },
           { text: '🗑 Hapus', callback_data: `${this.name}:delete:${id}` },
         ],
+        [{ text: '✏️ Teks alt', callback_data: `${this.name}:alt:${id}` }],
         [{ text: '🔙 Kembali', callback_data: `${this.name}:back` }],
       ],
     };
@@ -261,7 +541,7 @@ export class MediaCommand implements TelegramBotCommandInterface {
     const { pages, results } = await this._mediaService.getMedia(
       context.organization.id,
       Math.floor(page / 2) + 1,
-      search
+      this.escapeSearch(search)
     );
     const start = (page % 2) * PAGE_SIZE;
     const items = results.slice(start, start + PAGE_SIZE);
@@ -343,12 +623,7 @@ export class MediaCommand implements TelegramBotCommandInterface {
     context: TelegramBotContext,
     media: { id: string; originalName?: string; path: string; alt?: string }
   ) {
-    const caption = [
-      this.label(media),
-      ...(media.alt ? [`Teks alt: ${media.alt}`] : []),
-    ]
-      .join('\n')
-      .slice(0, 1024);
+    const caption = this.caption(media);
     const reply_markup = this.buttons(media.id);
 
     await telegramBotClient
@@ -381,21 +656,27 @@ export class MediaCommand implements TelegramBotCommandInterface {
       contentType,
     };
 
-    await telegramBotClient[method](
+    let sent = await telegramBotClient[method](
       context.chatId,
       file,
       options,
       fileOptions
-    ).catch((err) => {
-      if (method === 'sendDocument') {
-        throw err;
-      }
-      return telegramBotClient.sendDocument(
+    )
+      .then(() => true)
+      .catch(() => false);
+    if (!sent && method !== 'sendDocument') {
+      sent = await telegramBotClient
+        .sendDocument(context.chatId, file, options, fileOptions)
+        .then(() => true)
+        .catch(() => false);
+    }
+
+    if (!sent) {
+      await telegramBotClient.sendMessage(
         context.chatId,
-        file,
-        options,
-        fileOptions
+        `${caption}\n\nFile ini tidak bisa dikirim lewat Telegram, buka langsung di Postiz ya: ${media.path}`,
+        { reply_markup, disable_web_page_preview: true }
       );
-    });
+    }
   }
 }

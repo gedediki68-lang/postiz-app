@@ -10,7 +10,10 @@ import {
   TelegramBotCommandInterface,
   TelegramBotContext,
 } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.command.interface';
-import { providerName } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.helpers';
+import {
+  cut,
+  providerName,
+} from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.helpers';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { PostsService } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.service';
@@ -615,27 +618,41 @@ export class ChannelsCommand implements TelegramBotCommandInterface {
     const times = sortBy(
       this.times(channel).map((p) => this.formatTime(p.time, context.timezone))
     );
+    const shownTimes = times.slice(0, 24);
+    const shownSettings = settings.slice(0, 12);
 
     return {
       text: [
-        ...(notice ? [notice, ''] : []),
-        this.title(channel),
+        ...(notice ? [cut(notice, 200), ''] : []),
+        cut(this.title(channel), 300),
         `Status: ${status.join(', ') || 'aktif'}`,
-        ...(channel.customName ? [`Nama asli: ${channel.name}`] : []),
-        ...(channel.profile ? [`Profil: ${channel.profile}`] : []),
-        `Pelanggan: ${channel.customer?.name || 'tidak ada'}`,
-        `Jam posting (${context.timezone}): ${times.join(', ') || 'belum ada'}`,
+        ...(channel.customName ? [`Nama asli: ${cut(channel.name, 300)}`] : []),
+        ...(channel.profile ? [`Profil: ${cut(channel.profile, 300)}`] : []),
+        `Pelanggan: ${cut(channel.customer?.name || 'tidak ada', 150)}`,
+        `Jam posting (${context.timezone}): ${
+          shownTimes.join(', ') || 'belum ada'
+        }${
+          times.length > shownTimes.length
+            ? `, +${times.length - shownTimes.length} lagi`
+            : ''
+        }`,
         ...(settings.length
           ? [
-              `Pengaturan: ${settings
-                .map((p) => `${p.title} ${this.settingValue(p)}`)
-                .join(', ')}`,
+              `Pengaturan: ${shownSettings
+                .map(
+                  (p) => `${cut(p.title, 80)} ${cut(this.settingValue(p), 80)}`
+                )
+                .join(', ')}${
+                settings.length > shownSettings.length
+                  ? `, +${
+                      settings.length - shownSettings.length
+                    } pengaturan lagi`
+                  : ''
+              }`,
             ]
           : []),
         `ID Akun: ${channel.id}`,
-      ]
-        .join('\n')
-        .slice(0, 4000),
+      ].join('\n'),
       reply_markup: {
         inline_keyboard: [
           ...chunk(
@@ -829,16 +846,24 @@ export class ChannelsCommand implements TelegramBotCommandInterface {
     }
 
     const settings = this.settings(channel);
+    const shownSettings = settings.slice(0, 8);
 
     return {
       text: [
-        `Pengaturan ${this.title(channel)}:`,
+        `Pengaturan ${cut(this.title(channel), 300)}:`,
         '',
-        ...settings.flatMap((p) => [
-          `${p.title}: ${this.settingValue(p)}`,
-          ...(p.description ? [p.description] : []),
+        ...shownSettings.flatMap((p) => [
+          `${cut(p.title, 120)}: ${cut(this.settingValue(p), 120)}`,
+          ...(p.description ? [cut(p.description, 160)] : []),
           '',
         ]),
+        ...(settings.length > shownSettings.length
+          ? [
+              `Masih ada ${
+                settings.length - shownSettings.length
+              } pengaturan lain. Semua tombolnya tetap ada di bawah.`,
+            ]
+          : []),
       ]
         .join('\n')
         .trim(),
@@ -849,9 +874,10 @@ export class ChannelsCommand implements TelegramBotCommandInterface {
               p.type === 'checkbox'
                 ? [
                     {
-                      text: `${p.value ? 'Nonaktifkan' : 'Aktifkan'} ${
-                        p.title
-                      }`,
+                      text: `${p.value ? 'Nonaktifkan' : 'Aktifkan'} ${cut(
+                        p.title,
+                        35
+                      )}`,
                       callback_data: `${this.name}:pref:${id}:${index}`,
                     },
                   ]

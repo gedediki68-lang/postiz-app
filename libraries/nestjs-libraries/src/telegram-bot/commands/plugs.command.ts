@@ -58,6 +58,30 @@ type View = {
   reply_markup: TelegramBot.InlineKeyboardMarkup;
 };
 
+const plugTexts: Record<string, string> = {
+  'Auto Repost Posts': 'Repost otomatis',
+  'Auto plug post': 'Postingan tambahan otomatis',
+  'Add Re-posters': 'Tambah akun repost',
+  'Add comments by a different account': 'Komentar dari akun lain',
+  'When a post reached a certain number of likes, repost it to increase engagement (1 week old posts)':
+    'Saat postingan mencapai jumlah suka tertentu, repost postingan itu supaya interaksinya meningkat. Berlaku untuk postingan berusia satu minggu.',
+  'When a post reached a certain number of likes, add another post to it so you followers get a notification about your promotion':
+    'Saat postingan mencapai jumlah suka tertentu, tambahkan postingan lain sebagai balasan supaya pengikutmu melihat promosinya.',
+  'Add accounts to repost your post':
+    'Tambahkan akun yang akan me-repost postinganmu.',
+  'Add accounts to comment on your post':
+    'Tambahkan akun yang akan mengomentari postinganmu.',
+  'The amount of likes to trigger the repost':
+    'Jumlah suka yang memicu aksi ini',
+  'Message content to plug': 'Isi postingan tambahan',
+};
+
+const plugExamples: Record<string, string> = {
+  'Amount of likes': '100',
+  'Post to plug': 'Lihat promo lengkapnya di sini',
+  'Enter your comment here': 'Postingan yang bagus!',
+};
+
 @Injectable()
 export class PlugsCommand implements TelegramBotCommandInterface {
   constructor(
@@ -273,6 +297,17 @@ export class PlugsCommand implements TelegramBotCommandInterface {
     return new RegExp(pattern, flags);
   }
 
+  private plugText(text: string) {
+    return plugTexts[text] || text;
+  }
+
+  private plugExample(field: Plug['fields'][number]) {
+    return (
+      plugExamples[field.placeholder] ||
+      (field.type === 'number' ? '100' : field.placeholder || 'contoh nilai')
+    );
+  }
+
   private edit(message: Message, { text, reply_markup }: View) {
     return telegramBotClient
       .editMessageText(text, { ...message, reply_markup })
@@ -295,7 +330,7 @@ export class PlugsCommand implements TelegramBotCommandInterface {
     const pages = Math.ceil(list.length / 8);
     const index = Math.min(Math.max(page, 0), pages - 1);
     return {
-      text: `Plug menjalankan aksi otomatis pada postingan yang sudah terbit — misalnya repost otomatis saat postingan mencapai jumlah like tertentu. Pilih akun${
+      text: `Plug menjalankan aksi otomatis pada postingan yang sudah terbit — misalnya repost otomatis saat postingan mencapai jumlah suka tertentu. Pilih akun${
         pages > 1 ? ` (halaman ${index + 1} dari ${pages})` : ''
       }:`,
       reply_markup: {
@@ -355,8 +390,11 @@ export class PlugsCommand implements TelegramBotCommandInterface {
         `Plug untuk ${this.channelName(integration)}:`,
         ...plugs.flatMap((p, index) => [
           '',
-          `${index + 1}. ${p.title} (${this.status(channel, p)})`,
-          p.description,
+          `${index + 1}. ${this.plugText(p.title)} (${this.status(
+            channel,
+            p
+          )})`,
+          this.plugText(p.description),
         ]),
         '',
         'Pilih plug untuk mengatur, mengubah, atau menyalakan dan mematikannya.',
@@ -365,7 +403,7 @@ export class PlugsCommand implements TelegramBotCommandInterface {
         inline_keyboard: [
           ...plugs.map((p, index) => [
             {
-              text: `${index + 1}. ${p.title}`,
+              text: `${index + 1}. ${this.plugText(p.title)}`,
               callback_data: `${this.name}:plug:${integration.id}:${index}`,
             },
           ]),
@@ -393,13 +431,16 @@ export class PlugsCommand implements TelegramBotCommandInterface {
     return {
       text: [
         ...(notice ? [notice, ''] : []),
-        `${plug.title} di ${this.channelName(channel.integration)}`,
-        plug.description,
+        `${this.plugText(plug.title)} di ${this.channelName(
+          channel.integration
+        )}`,
+        this.plugText(plug.description),
         '',
         `Status: ${this.status(channel, plug)}`,
         ...(saved
           ? plug.fields.map(
-              (p) => `${p.description}: ${cut(values[p.name], 300)}`
+              (p) =>
+                `${this.plugText(p.description)}: ${cut(values[p.name], 300)}`
             )
           : []),
       ].join('\n'),
@@ -490,15 +531,24 @@ export class PlugsCommand implements TelegramBotCommandInterface {
     const current = form.values[field.name];
     const view: View = {
       text: [
-        ...(invalid ? ['Nilainya tidak valid. Coba kirim lagi ya.', ''] : []),
-        `${plug.title} di ${this.channelName(channel.integration)}, langkah ${
-          form.step + 1
-        } dari ${plug.fields.length}`,
+        ...(invalid
+          ? [
+              `Nilainya tidak valid. Coba kirim lagi ya, contohnya ${this.plugExample(
+                field
+              )}.`,
+              '',
+            ]
+          : []),
+        `${this.plugText(plug.title)} di ${this.channelName(
+          channel.integration
+        )}, langkah ${form.step + 1} dari ${plug.fields.length}`,
         '',
-        field.description,
+        this.plugText(field.description),
         ...(current ? [`Nilai sekarang: ${cut(current, 300)}`] : []),
         '',
-        'Kirim nilainya sebagai pesan. Ketik /cancel untuk batal.',
+        `Kirim nilainya sebagai pesan. Contoh: ${this.plugExample(
+          field
+        )}. Ketik /cancel untuk batal.`,
       ].join('\n'),
       reply_markup: {
         inline_keyboard: [

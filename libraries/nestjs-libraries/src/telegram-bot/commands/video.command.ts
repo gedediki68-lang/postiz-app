@@ -1,8 +1,9 @@
 import { HttpException, Injectable } from '@nestjs/common';
 import TelegramBot from 'node-telegram-bot-api';
 import { Readable } from 'stream';
-import { chunk, lowerCase, pickBy, upperFirst } from 'lodash';
+import { chunk, get, has, lowerCase, set, unset, upperFirst } from 'lodash';
 import { telegramBotClient } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.client';
+import { translateError } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.errors';
 import {
   TelegramBotCommandInterface,
   TelegramBotContext,
@@ -18,12 +19,32 @@ type VideoState = {
   params: Record<string, any>;
   names: Record<string, string>;
   key?: string;
-  kind?: 'text' | 'number' | 'choice' | 'media';
+  path?: string[];
+  required?: boolean;
+  kind?: 'text' | 'number' | 'choice' | 'media' | 'json';
+  schemaType?: string;
+  example?: string;
+  mediaType?: 'array' | 'object';
   options?: { id: any; name: string }[];
   media?: { id: string; path: string }[];
   min?: number;
   max?: number;
   message?: number;
+};
+
+type VideoSchema = {
+  schemas: Record<string, any>;
+  properties: Record<string, any>;
+  required: string[];
+};
+
+type VideoQuestion = {
+  path: string[];
+  key: string;
+  label: string;
+  property: any;
+  required: boolean;
+  media?: 'array' | 'object';
 };
 
 @Injectable()
@@ -68,7 +89,7 @@ export class VideoCommand implements TelegramBotCommandInterface {
       return this.photo(context, message, video);
     }
 
-    if (video.kind !== 'text' && video.kind !== 'number') {
+    if (!['text', 'number', 'json'].includes(video.kind)) {
       await telegramBotClient.sendMessage(
         context.chatId,
         'Lanjutkan dengan mengetuk tombol di atas ya, atau ketik /cancel untuk batal.'
@@ -77,7 +98,37 @@ export class VideoCommand implements TelegramBotCommandInterface {
     }
 
     const text = (message.text || '').trim();
-    const value = video.kind === 'number' ? Number(text) : text;
+    let value: any = video.kind === 'number' ? Number(text) : text;
+    if (video.kind === 'json' && text) {
+      try {
+        value = JSON.parse(text);
+      } catch (err) {
+        await telegramBotClient.sendMessage(
+          context.chatId,
+          `Format JSON-nya belum benar. Contoh: ${
+            video.example || '{}'
+          }. Coba kirim lagi ya, atau ketik /cancel untuk batal.`
+        );
+        return;
+      }
+
+      if (
+        (video.schemaType === 'array' && !Array.isArray(value)) ||
+        (video.schemaType === 'object' &&
+          (Array.isArray(value) || !value || typeof value !== 'object'))
+      ) {
+        await telegramBotClient.sendMessage(
+          context.chatId,
+          `Jawabannya harus berupa ${
+            video.schemaType === 'array' ? 'daftar' : 'objek'
+          } JSON. Contoh: ${
+            video.example || '{}'
+          }. Coba kirim lagi ya, atau ketik /cancel untuk batal.`
+        );
+        return;
+      }
+    }
+
     if (!text || (video.kind === 'number' && !Number.isFinite(value))) {
       await telegramBotClient.sendMessage(
         context.chatId,
@@ -88,7 +139,7 @@ export class VideoCommand implements TelegramBotCommandInterface {
       return;
     }
 
-    video.params[video.key] = value;
+    this.assign(video, value);
     return this.step(context, video);
   }
 
@@ -137,13 +188,13 @@ export class VideoCommand implements TelegramBotCommandInterface {
       if (!option) {
         return;
       }
-      state.params[state.key] = option.id;
-      state.names[state.key] = option.name;
+      this.assign(state, option.id);
+      state.names[this.pathName(state.path || [state.key])] = option.name;
       return this.step(context, state, messageId);
     }
 
     if (action === 'skip' && state.key) {
-      state.params[state.key] = null;
+      this.assign(state, null);
       return this.step(context, state, messageId);
     }
 
@@ -151,22 +202,25 @@ export class VideoCommand implements TelegramBotCommandInterface {
       if ((state.media?.length || 0) < state.min) {
         return `Kirim minimal ${state.min} foto dulu ya, baru ketuk Selesai.`;
       }
-      state.params[state.key] = state.media || [];
+      this.assign(
+        state,
+        state.mediaType === 'object'
+          ? state.media?.[0] || null
+          : state.media || []
+      );
       delete state.media;
       return this.step(context, state, messageId);
     }
 
     if (action === 'back') {
       const video = this.video(state.type);
-      const answered = video
-        ? Object.keys(this.schema(video).properties).filter(
-            (p) => p in state.params
-          )
+      const schema = video && this.schema(video);
+      const answered = schema
+        ? this.questions(schema).filter((p) => has(state.params, p.path))
         : [];
       delete state.media;
       if (answered.length) {
-        delete state.params[answered[answered.length - 1]];
-        delete state.names[answered[answered.length - 1]];
+        this.removeParam(state, answered[answered.length - 1].path);
       } else if (state.output) {
         delete state.output;
       } else {
@@ -186,12 +240,203 @@ export class VideoCommand implements TelegramBotCommandInterface {
       .find((p) => p.identifier === type);
   }
 
-  private schema(video: { dto: any }) {
-    const schema: any = getValidationSchemas()[video.dto.name] || {};
+  private schema(video: { dto: any }): VideoSchema {
+    const schemas = getValidationSchemas() as Record<string, any>;
+    const schema = this.resolveSchema(schemas[video.dto.name] || {}, schemas);
     return {
+      schemas,
       properties: (schema.properties || {}) as Record<string, any>,
       required: (schema.required || []) as string[],
     };
+  }
+
+  private resolveSchema(schema: any, schemas: Record<string, any>) {
+    let current = schema || {};
+    const seen = new Set<string>();
+    while (current.$ref && !seen.has(current.$ref)) {
+      seen.add(current.$ref);
+      const name = String(current.$ref).split('/').pop();
+      const target = name && schemas[name];
+      if (!target) {
+        break;
+      }
+      const siblings = { ...current };
+      delete siblings.$ref;
+      current = { ...target, ...siblings };
+    }
+    return current;
+  }
+
+  private mediaType(
+    property: any,
+    schemas: Record<string, any>
+  ): 'array' | 'object' | undefined {
+    const resolved = this.resolveSchema(property, schemas);
+    const items = this.resolveSchema(resolved.items, schemas);
+    if (
+      resolved.type === 'array' &&
+      items?.properties?.id &&
+      items?.properties?.path
+    ) {
+      return 'array';
+    }
+    if (
+      (resolved.type === 'object' || resolved.properties) &&
+      resolved.properties?.id &&
+      resolved.properties?.path
+    ) {
+      return 'object';
+    }
+    return undefined;
+  }
+
+  private questions(
+    schema: VideoSchema,
+    properties = schema.properties,
+    required = schema.required,
+    prefix: string[] = [],
+    inheritedRequired = true,
+    depth = 0
+  ): VideoQuestion[] {
+    return Object.keys(properties).flatMap((key) => {
+      const property = this.resolveSchema(properties[key], schema.schemas);
+      const path = [...prefix, key];
+      const isRequired = inheritedRequired && required.includes(key);
+      const media = this.mediaType(property, schema.schemas);
+      if (
+        !media &&
+        property.type === 'object' &&
+        property.properties &&
+        Object.keys(property.properties).length &&
+        isRequired &&
+        depth < 5
+      ) {
+        return this.questions(
+          schema,
+          property.properties,
+          property.required || [],
+          path,
+          isRequired,
+          depth + 1
+        );
+      }
+
+      return [
+        {
+          path,
+          key,
+          label: path.map((p) => lowerCase(p)).join(' '),
+          property,
+          required: isRequired,
+          ...(media ? { media } : {}),
+        },
+      ];
+    });
+  }
+
+  private pathName(path: (string | undefined)[]) {
+    return path.filter(Boolean).join('.');
+  }
+
+  private assign(state: VideoState, value: any) {
+    const path = state.path?.length ? state.path : state.key ? [state.key] : [];
+    if (path.length) {
+      set(state.params, path, value);
+    }
+  }
+
+  private removeParam(state: VideoState, path: string[]) {
+    unset(state.params, path);
+    delete state.names[this.pathName(path)];
+    for (let length = path.length - 1; length > 0; length--) {
+      const parentPath = path.slice(0, length);
+      const parent = get(state.params, parentPath);
+      if (
+        parent &&
+        typeof parent === 'object' &&
+        !Array.isArray(parent) &&
+        !Object.keys(parent).length
+      ) {
+        unset(state.params, parentPath);
+      }
+    }
+  }
+
+  private cleanParams(params: Record<string, any>): Record<string, any> {
+    const clean = (value: any): any => {
+      if (Array.isArray(value)) {
+        return value.map(clean);
+      }
+      if (value && typeof value === 'object') {
+        return Object.entries(value).reduce((all, [key, item]) => {
+          if (item !== null && item !== undefined) {
+            all[key] = clean(item);
+          }
+          return all;
+        }, {} as Record<string, any>);
+      }
+      return value;
+    };
+    return clean(params);
+  }
+
+  private exampleValue(
+    property: any,
+    schemas: Record<string, any>,
+    depth = 0
+  ): any {
+    const resolved = this.resolveSchema(property, schemas);
+    if (Array.isArray(resolved.enum) && resolved.enum.length) {
+      return resolved.enum[0];
+    }
+    if (depth >= 3) {
+      return resolved.type === 'array'
+        ? []
+        : resolved.type === 'object'
+        ? {}
+        : 'teks';
+    }
+    if (resolved.type === 'array') {
+      return [this.exampleValue(resolved.items, schemas, depth + 1)];
+    }
+    if (resolved.type === 'object' && resolved.properties) {
+      return Object.keys(resolved.properties)
+        .slice(0, 2)
+        .reduce((all, key) => {
+          all[key] = this.exampleValue(
+            resolved.properties[key],
+            schemas,
+            depth + 1
+          );
+          return all;
+        }, {} as Record<string, any>);
+    }
+    if (['number', 'integer'].includes(resolved.type)) {
+      return 5;
+    }
+    if (resolved.type === 'boolean') {
+      return true;
+    }
+    return 'teks';
+  }
+
+  private example(property: any, schemas: Record<string, any>) {
+    return JSON.stringify(this.exampleValue(property, schemas));
+  }
+
+  private valueLabel(state: VideoState, question: VideoQuestion, value: any) {
+    if (question.media === 'object') {
+      return value ? '1 foto' : 'tidak ada';
+    }
+    if (question.media === 'array') {
+      return Array.isArray(value) && value.length
+        ? `${value.length} foto`
+        : 'tidak ada';
+    }
+    if (Array.isArray(value) || (value && typeof value === 'object')) {
+      return JSON.stringify(value);
+    }
+    return state.names[this.pathName(question.path)] || String(value);
   }
 
   private async select(
@@ -214,7 +459,7 @@ export class VideoCommand implements TelegramBotCommandInterface {
         throw err;
       }
       await this._telegramBotService.clearInput(context.chatId);
-      await this.reply(context, err.message, edit);
+      await this.reply(context, translateError(err.message), edit);
       return;
     }
 
@@ -234,7 +479,12 @@ export class VideoCommand implements TelegramBotCommandInterface {
     const videos = this._mediaService.getVideoOptions();
     const video = this.video(state.type);
     delete state.key;
+    delete state.path;
+    delete state.required;
     delete state.kind;
+    delete state.schemaType;
+    delete state.example;
+    delete state.mediaType;
     delete state.options;
 
     if (!video) {
@@ -274,9 +524,10 @@ export class VideoCommand implements TelegramBotCommandInterface {
       );
     }
 
-    const { properties, required } = this.schema(video);
-    const key = Object.keys(properties).find((p) => !(p in state.params));
-    if (!key) {
+    const schema = this.schema(video);
+    const questions = this.questions(schema);
+    const question = questions.find((p) => !has(state.params, p.path));
+    if (!question) {
       return this.show(
         context,
         state,
@@ -285,18 +536,18 @@ export class VideoCommand implements TelegramBotCommandInterface {
           `Format: ${
             state.output === 'horizontal' ? 'Horizontal' : 'Vertikal'
           }`,
-          ...Object.keys(properties)
-            .filter((p) => state.params[p] !== null)
-            .map((p) => {
-              const value = state.params[p];
-              return `${upperFirst(lowerCase(p))}: ${
-                !Array.isArray(value)
-                  ? state.names[p] || String(value)
-                  : value.length
-                  ? `${value.length} foto`
-                  : 'tidak ada'
-              }`.slice(0, 300);
-            }),
+          ...questions
+            .filter(
+              (p) =>
+                has(state.params, p.path) && get(state.params, p.path) !== null
+            )
+            .map((p) =>
+              `${upperFirst(p.label)}: ${this.valueLabel(
+                state,
+                p,
+                get(state.params, p.path)
+              )}`.slice(0, 300)
+            ),
           '',
           'Kalau sudah yakin, ketuk tombol Buat video. Ini memakai 1 kredit AI video.',
         ].join('\n'),
@@ -306,40 +557,82 @@ export class VideoCommand implements TelegramBotCommandInterface {
       );
     }
 
-    const property = properties[key];
-    const label = lowerCase(key);
-    const skip = required.includes(key)
+    const property = question.property;
+    const label = question.label;
+    const skip = question.required
       ? []
       : [[{ text: 'Lewati', callback_data: `${this.name}:skip` }]];
-    state.key = key;
+    state.key = question.key;
+    state.path = question.path;
+    state.required = question.required;
 
     if (
-      property.type === 'array' &&
-      property.items?.properties?.id &&
-      property.items?.properties?.path
+      question.key === 'prompt' &&
+      question.path.length === 1 &&
+      state.prompt &&
+      !['object', 'array'].includes(property.type)
     ) {
+      this.assign(state, state.prompt);
+      delete state.prompt;
+      return this.step(context, state, edit);
+    }
+
+    if (question.media) {
       const count = state.media?.length || 0;
       state.kind = 'media';
-      state.min = property.minItems || 0;
-      state.max = property.maxItems || 10;
+      state.mediaType = question.media;
+      state.min =
+        question.media === 'object'
+          ? question.required
+            ? 1
+            : 0
+          : property.minItems || 0;
+      state.max = question.media === 'object' ? 1 : property.maxItems || 10;
+      const amount =
+        state.max === 1
+          ? 'satu'
+          : state.min === state.max
+          ? String(state.max)
+          : state.min
+          ? `antara ${state.min} dan ${state.max}`
+          : `maksimal ${state.max}`;
+      const rows = count
+        ? count >= state.min
+          ? [
+              [
+                {
+                  text: '✅ Selesai',
+                  callback_data: `${this.name}:done`,
+                },
+              ],
+            ]
+          : []
+        : !question.required
+        ? skip
+        : count >= state.min
+        ? [
+            [
+              {
+                text: '✅ Lanjut',
+                callback_data: `${this.name}:done`,
+              },
+            ],
+          ]
+        : [];
+
       return this.show(
         context,
         state,
         count
           ? `${count} dari ${state.max} foto sudah masuk. Kirim foto lagi atau ketuk Selesai.`
-          : `Kirim maksimal ${state.max} foto untuk ${label} video kamu${
-              state.min ? '' : ', atau ketuk Lewati kalau tidak mau pakai'
+          : `Kirim ${amount} foto untuk ${label} video kamu${
+              question.required
+                ? state.min
+                  ? ''
+                  : ', atau ketuk Lanjut kalau tidak mau menambahkan foto'
+                : ', atau ketuk Lewati kalau tidak mau pakai'
             }. Ketik /cancel untuk batal.`,
-        count >= state.min
-          ? [
-              [
-                {
-                  text: count ? '✅ Selesai' : 'Lewati',
-                  callback_data: `${this.name}:done`,
-                },
-              ],
-            ]
-          : [],
+        rows,
         true,
         edit
       );
@@ -354,7 +647,9 @@ export class VideoCommand implements TelegramBotCommandInterface {
         ]
       : [];
     const tool = !options.length
-      ? video.tools.find((p) => p.output.toLowerCase().includes(label))
+      ? video.tools.find((p) =>
+          p.output.toLowerCase().includes(lowerCase(question.key))
+        )
       : undefined;
     if (tool) {
       try {
@@ -404,22 +699,34 @@ export class VideoCommand implements TelegramBotCommandInterface {
       );
     }
 
+    if (
+      property.type === 'object' ||
+      property.type === 'array' ||
+      (property.properties && !question.media)
+    ) {
+      state.kind = 'json';
+      state.schemaType = property.type === 'array' ? 'array' : 'object';
+      state.example = this.example(property, schema.schemas);
+      return this.show(
+        context,
+        state,
+        `Ketik ${label} untuk video kamu dalam format JSON, contoh: ${state.example}. Ketik /cancel untuk batal.`,
+        skip,
+        true,
+        edit
+      );
+    }
+
     state.kind = ['number', 'integer'].includes(property.type)
       ? 'number'
       : 'text';
-    if (key === 'prompt' && state.prompt) {
-      state.params[key] = state.prompt;
-      delete state.prompt;
-      return this.step(context, state, edit);
-    }
-
     return this.show(
       context,
       state,
       `Ketik ${label} untuk video kamu${
         state.kind === 'number'
           ? ' berupa angka, contoh: 5'
-          : key === 'prompt'
+          : question.key === 'prompt'
           ? ', contoh: kucing berlari di taman dengan gaya sinematik'
           : ' sebagai pesan teks'
       }. Ketik /cancel untuk batal.`,
@@ -510,10 +817,10 @@ export class VideoCommand implements TelegramBotCommandInterface {
       return;
     }
 
-    if (file.file_size > 20 * 1024 * 1024) {
+    if (file.file_size >= 20 * 1024 * 1024) {
       await telegramBotClient.sendMessage(
         context.chatId,
-        'Bot Telegram cuma bisa menerima file sampai 20 MB. Kirim foto yang lebih kecil ya.'
+        'Ukuran foto yang bisa diterima bot Telegram harus di bawah 20 MB. Kirim foto yang lebih kecil ya, atau unggah lewat dashboard Postiz.'
       );
       return;
     }
@@ -526,19 +833,39 @@ export class VideoCommand implements TelegramBotCommandInterface {
         file.file_size
       );
     } catch (err) {
+      const text = (
+        err instanceof Error ? err.message : String(err)
+      ).toLowerCase();
+      if (
+        !(err instanceof HttpException) &&
+        (text.includes('file is too big') || text.includes('file is too large'))
+      ) {
+        await telegramBotClient.sendMessage(
+          context.chatId,
+          'Foto ini terlalu besar untuk diambil bot Telegram. Kirim foto yang lebih kecil ya, atau unggah lewat dashboard Postiz.'
+        );
+        return;
+      }
       if (!(err instanceof HttpException) || err.getStatus() >= 500) {
         throw err;
       }
       await telegramBotClient.sendMessage(
         context.chatId,
-        `Foto ini tidak bisa ditambahkan: ${err.message}. Coba kirim ulang atau kirim foto lain ya.`
+        text.includes('too large')
+          ? 'Foto ini terlalu besar. Ukuran foto maksimal 10 MB, jadi kecilkan dulu atau kirim foto lain ya.'
+          : text.includes('unsupported file type')
+          ? 'File ini bukan foto yang didukung. Kirim foto JPG, PNG, GIF, atau WebP ya.'
+          : `Foto ini tidak bisa ditambahkan: ${err.message}. Coba kirim ulang atau kirim foto lain ya.`
       );
       return;
     }
 
     state.media = [...(state.media || []), { id: media.id, path: media.path }];
     if (state.media.length >= state.max) {
-      state.params[state.key] = state.media;
+      this.assign(
+        state,
+        state.mediaType === 'object' ? state.media[0] : state.media
+      );
       delete state.media;
     }
     return this.step(context, state);
@@ -557,30 +884,34 @@ export class VideoCommand implements TelegramBotCommandInterface {
         {
           type: state.type,
           output: state.output,
-          customParams: pickBy(state.params, (p) => p !== null),
+          customParams: this.cleanParams(state.params),
         }
       );
-      await telegramBotClient
-        .editMessageText(
-          'Video kamu sedang dibuat, biasanya butuh beberapa menit. Ketuk tombol Cek status untuk melihat apakah sudah jadi.',
-          {
-            chat_id: context.chatId,
-            message_id: messageId,
-            reply_markup: {
-              inline_keyboard: [
-                [
-                  {
-                    text: '🔄 Cek status',
-                    callback_data: `${this.name}:status:${jobId.slice(
-                      `video_${context.organization.id}_`.length
-                    )}`,
-                  },
-                ],
-              ],
+      const text =
+        'Video kamu sedang dibuat. Pembuatan video AI biasanya butuh sekitar 5-15 menit, kadang lebih lama saat antre. Ketuk tombol Cek status setelah beberapa menit untuk melihat apakah sudah jadi.';
+      const reply_markup = {
+        inline_keyboard: [
+          [
+            {
+              text: '🔄 Cek status',
+              callback_data: `${this.name}:status:${jobId.slice(
+                `video_${context.organization.id}_`.length
+              )}`,
             },
-          }
-        )
-        .catch(() => {});
+          ],
+        ],
+      };
+      await telegramBotClient
+        .editMessageText(text, {
+          chat_id: context.chatId,
+          message_id: messageId,
+          reply_markup,
+        })
+        .catch(() =>
+          telegramBotClient
+            .sendMessage(context.chatId, text, { reply_markup })
+            .catch(() => {})
+        );
     } catch (err) {
       const response: any =
         err instanceof HttpException ? err.getResponse() : undefined;
@@ -588,13 +919,13 @@ export class VideoCommand implements TelegramBotCommandInterface {
         context,
         err instanceof HttpException && err.getStatus() === 402
           ? 'Kredit AI video di akun kamu sudah habis. Isi ulang atau upgrade paketmu di dashboard Postiz dulu ya.'
-          : `Video tidak bisa dibuat: ${
+          : `Video tidak bisa dibuat: ${translateError(
               Array.isArray(response?.message)
                 ? response.message.join(', ')
                 : err instanceof Error
                 ? err.message
                 : String(err)
-            }. Ketik /video untuk mencoba lagi.`,
+            )}. Ketik /video untuk mencoba lagi.`,
         messageId
       );
     }
@@ -621,40 +952,47 @@ export class VideoCommand implements TelegramBotCommandInterface {
     }
 
     if (job.status === 'pending') {
-      return 'Video kamu masih dibuat, coba cek lagi sekitar satu menit lagi ya.';
+      return 'Video kamu masih dibuat. Pembuatan biasanya butuh sekitar 5-15 menit total, jadi coba cek lagi 2-3 menit lagi ya.';
     }
 
-    await telegramBotClient
-      .editMessageText(
-        job.status === 'completed'
-          ? 'Yeay, video kamu sudah jadi!'
-          : `Video tidak bisa dibuat: ${job.error}. Ketik /video untuk mencoba lagi.`.slice(
-              0,
-              4000
-            ),
-        {
-          chat_id: context.chatId,
-          message_id: messageId,
-          ...(job.status === 'completed'
-            ? {
-                reply_markup: {
-                  inline_keyboard: [
-                    [
-                      {
-                        text: '🎬 Lihat video',
-                        callback_data: `media:view:${job.id}`,
-                      },
-                      {
-                        text: '➕ Pakai di postingan',
-                        callback_data: `post:addmedia:${job.id}`,
-                      },
-                    ],
-                  ],
+    const text =
+      job.status === 'completed'
+        ? 'Yeay, video kamu sudah jadi dan tersimpan di galeri media!'
+        : `Video tidak bisa dibuat: ${job.error}. Ketik /video untuk mencoba lagi.`.slice(
+            0,
+            4000
+          );
+    const reply_markup =
+      job.status === 'completed'
+        ? {
+            inline_keyboard: [
+              [
+                {
+                  text: '🎬 Lihat video',
+                  callback_data: `media:view:${job.id}`,
                 },
-              }
-            : {}),
-        }
-      )
-      .catch(() => {});
+                {
+                  text: '➕ Pakai di postingan',
+                  callback_data: `post:addmedia:${job.id}`,
+                },
+              ],
+            ],
+          }
+        : undefined;
+    await telegramBotClient
+      .editMessageText(text, {
+        chat_id: context.chatId,
+        message_id: messageId,
+        ...(reply_markup ? { reply_markup } : {}),
+      })
+      .catch(() =>
+        telegramBotClient
+          .sendMessage(
+            context.chatId,
+            text,
+            reply_markup ? { reply_markup } : {}
+          )
+          .catch(() => {})
+      );
   }
 }

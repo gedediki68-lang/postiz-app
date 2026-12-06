@@ -1,6 +1,7 @@
 import { HttpException, Injectable } from '@nestjs/common';
 import TelegramBot from 'node-telegram-bot-api';
 import { telegramBotClient } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.client';
+import { translateError } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.errors';
 import {
   TelegramBotCommandInterface,
   TelegramBotContext,
@@ -119,9 +120,9 @@ export class ImageCommand implements TelegramBotCommandInterface {
         context.chatId,
         err instanceof HttpException && err.getStatus() === 402
           ? noCredits
-          : `Gambar tidak bisa dibuat: ${
+          : `Gambar tidak bisa dibuat: ${translateError(
               err instanceof Error ? err.message : String(err)
-            }. Coba lagi dengan deskripsi yang berbeda ya.`
+            )}. Coba lagi dengan deskripsi yang berbeda ya.`
       );
       return;
     }

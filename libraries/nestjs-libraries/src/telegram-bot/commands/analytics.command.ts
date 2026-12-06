@@ -493,7 +493,7 @@ export class AnalyticsCommand implements TelegramBotCommandInterface {
                 Math.abs(change) >= 1000
                   ? '>999'
                   : this.fixed(Math.abs(change), 1)
-              }% dibanding ${this.value(previous, metric)})`
+              }% dibanding periode sebelumnya: ${this.value(previous, metric)})`
             : ''
         }`
       );

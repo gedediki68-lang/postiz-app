@@ -73,7 +73,12 @@ services:
       MASTODON_CLIENT_SECRET: ''
 
       # === Telegram bot to control Postiz from a chat (a different bot than the Telegram channel)
+      # Long polling is enabled by default. If you run multiple Postiz replicas, keep it
+      # enabled on one replica only and set TELEGRAM_CONTROL_BOT_POLLING to 'false' on the others.
       TELEGRAM_CONTROL_BOT_TOKEN: ''
+      TELEGRAM_CONTROL_BOT_POLLING: 'true'
+      # Only needed for a self-hosted Telegram Bot API server; leave empty for api.telegram.org.
+      TELEGRAM_CONTROL_BOT_API_URL: ''
 
       # === OAuth & Authentik Settings
       # NEXT_PUBLIC_POSTIZ_OAUTH_DISPLAY_NAME: 'Authentik'

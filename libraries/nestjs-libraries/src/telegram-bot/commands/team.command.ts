@@ -13,7 +13,7 @@ import { TelegramBotService } from '@gitroom/nestjs-libraries/database/prisma/te
 import { pricing } from '@gitroom/nestjs-libraries/database/prisma/subscriptions/pricing';
 
 const roles: Record<Role, string> = {
-  SUPERADMIN: 'Super Admin',
+  SUPERADMIN: 'Admin Utama',
   ADMIN: 'Admin',
   USER: 'Anggota',
 };

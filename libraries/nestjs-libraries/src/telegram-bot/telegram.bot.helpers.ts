@@ -25,11 +25,127 @@ export const providerName = (
     integrationManager.getSocialIntegration(identifier)?.name || identifier
   ).replace(/\s+/g, ' ');
 
-export const textToHtml = (text: string) =>
-  text
-    .split('\n')
-    .map((p) => `<p>${escape(p)}</p>`)
+// The subset of Telegram formatting entities that has an HTML equivalent.
+// Bold/underline/link use the tags the web composer produces (and
+// sanitizePostContent keeps), the rest is still written out so the draft
+// HTML stays faithful even though publishing flattens it.
+const entityTags = (
+  entity: TelegramBot.MessageEntity
+): [string, string] | null => {
+  // the typings predate blockquote entities, hence the string comparison
+  switch (entity.type as string) {
+    case 'bold':
+      return ['<strong>', '</strong>'];
+    case 'italic':
+      return ['<em>', '</em>'];
+    case 'underline':
+      return ['<u>', '</u>'];
+    case 'strikethrough':
+      return ['<s>', '</s>'];
+    case 'code':
+      return ['<code>', '</code>'];
+    case 'pre':
+      return ['<pre>', '</pre>'];
+    case 'blockquote':
+    case 'expandable_blockquote':
+      return ['<blockquote>', '</blockquote>'];
+    case 'text_link':
+      return entity.url ? [`<a href="${escape(entity.url)}">`, '</a>'] : null;
+    default:
+      return null;
+  }
+};
+
+// Telegram entity offsets count UTF-16 code units, the same units js string
+// indexes use, so slicing is direct even with emoji or multibyte characters.
+// Entities of a message never overlap partially: one contains the other or
+// they are disjoint, so a recursive walk produces correctly nested tags.
+const renderEntities = (
+  text: string,
+  entities: TelegramBot.MessageEntity[]
+): string => {
+  const sorted = (entities || [])
+    .filter((p) => p.length > 0)
+    .sort((a, b) => a.offset - b.offset || b.length - a.length);
+  const render = (
+    start: number,
+    end: number,
+    list: TelegramBot.MessageEntity[]
+  ): string => {
+    let html = '';
+    let pos = start;
+    for (let i = 0; i < list.length; i++) {
+      const entity = list[i];
+      const from = entity.offset;
+      const to = entity.offset + entity.length;
+      if (from < pos || from >= end || to > end) {
+        continue;
+      }
+
+      if (from > pos) {
+        html += escape(text.slice(pos, from));
+      }
+
+      const inner: TelegramBot.MessageEntity[] = [];
+      let j = i + 1;
+      for (; j < list.length && list[j].offset < to; j++) {
+        if (
+          list[j].offset >= from &&
+          list[j].offset + list[j].length <= to &&
+          list[j].type !== entity.type
+        ) {
+          inner.push(list[j]);
+        }
+      }
+
+      const tags = entityTags(entity);
+      const content = render(from, to, inner);
+      html += tags ? tags[0] + content + tags[1] : content;
+      pos = to;
+      i = j - 1;
+    }
+
+    return html + escape(text.slice(pos, end));
+  };
+
+  return render(0, text.length, sorted);
+};
+
+export const textToHtml = (
+  text: string,
+  entities: TelegramBot.MessageEntity[] = []
+) => {
+  if (!entities?.length) {
+    return text
+      .split('\n')
+      .map((p) => `<p>${escape(p)}</p>`)
+      .join('');
+  }
+
+  // an entity covering several lines is clipped per line, so every line is
+  // a valid standalone <p> and multi-line formatting still applies
+  const lines: { start: number; end: number }[] = [];
+  let start = 0;
+  for (let index = 0; index <= text.length; index++) {
+    if (index === text.length || text[index] === '\n') {
+      lines.push({ start, end: index });
+      start = index + 1;
+    }
+  }
+
+  return lines
+    .map(({ start, end }) => {
+      const clipped = entities.flatMap((entity) => {
+        const from = Math.max(entity.offset, start);
+        const to = Math.min(entity.offset + entity.length, end);
+        return to > from
+          ? [{ ...entity, offset: from - start, length: to - from }]
+          : [];
+      });
+      return `<p>${renderEntities(text.slice(start, end), clipped)}</p>`;
+    })
     .join('');
+};
 
 export const htmlToText = (html: string, max?: number) => {
   const text = unescape(

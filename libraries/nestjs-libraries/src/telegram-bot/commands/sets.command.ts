@@ -572,7 +572,7 @@ export class SetsCommand implements TelegramBotCommandInterface {
           channels
             .map(
               (p) =>
-                `${p.name} (${providerName(
+                `${p.customName || p.name} (${providerName(
                   this._integrationManager,
                   p.providerIdentifier
                 )})`

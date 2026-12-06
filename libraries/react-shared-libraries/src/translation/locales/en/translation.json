@@ -1149,5 +1149,15 @@
   "are_you_sure_disconnect_telegram": "Are you sure you want to disconnect this Telegram account?",
   "yes_disconnect": "Yes, disconnect",
   "telegram_bot_disconnected": "Telegram account disconnected",
-  "telegram_bot_could_not_disconnect": "Could not disconnect the Telegram account"
+  "telegram_bot_could_not_disconnect": "Could not disconnect the Telegram account",
+  "telegram_bot_link_account_title": "Link your Telegram account",
+  "telegram_bot_deep_link_hint": "Open the bot with this link, the code is filled in automatically",
+  "telegram_bot_copy_link": "Copy link",
+  "telegram_bot_link_copied": "Link copied to clipboard",
+  "telegram_bot_manual_command_hint": "Already chatting with the bot? Telegram can drop the code from the link, in that case copy this command and send it to the bot manually",
+  "telegram_bot_waiting_for_link": "Waiting for the account to link, this list refreshes automatically",
+  "telegram_bot_account_linked": "Telegram account linked",
+  "telegram_bot_notifications_on": "Notifications on",
+  "telegram_bot_notifications_off": "Notifications off",
+  "telegram_bot_notifications_hint": "Turn notifications on or off with the /notifications command in Telegram"
 }

@@ -12,7 +12,7 @@ import { TelegramBotService } from '@gitroom/nestjs-libraries/database/prisma/te
 const roles: Record<Role, string> = {
   SUPERADMIN: 'Admin Utama',
   ADMIN: 'Admin',
-  USER: 'Pengguna',
+  USER: 'Anggota',
 };
 
 @Injectable()

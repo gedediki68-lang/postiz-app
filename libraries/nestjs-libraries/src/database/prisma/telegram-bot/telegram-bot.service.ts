@@ -71,13 +71,12 @@ export class TelegramBotService {
     chat: { chatId: string; name?: string; username?: string }
   ) {
     const link = JSON.parse(
-      (await ioRedis.get(`telegramBotLink:${code}`)) || 'null'
+      (await ioRedis.getdel(`telegramBotLink:${code}`)) || 'null'
     ) as { org: string; user: string } | null;
     if (!link) {
       return false;
     }
 
-    await ioRedis.del(`telegramBotLink:${code}`);
     return this._telegramBotRepository.createOrUpdateLink(
       link.org,
       link.user,

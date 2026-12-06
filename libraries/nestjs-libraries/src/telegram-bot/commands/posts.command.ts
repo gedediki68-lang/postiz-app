@@ -59,19 +59,22 @@ const filters: Record<
   drafts: {
     name: 'Draf',
     title: 'Draf',
-    empty: 'Belum ada draf.',
+    empty:
+      'Belum ada draf. Saat menulis postingan, pilih Simpan sebagai draf, lalu drafnya akan muncul di sini.',
     state: 'draft',
   },
   published: {
     name: 'Terbit',
     title: 'Postingan yang sudah terbit',
-    empty: 'Belum ada postingan yang terbit.',
+    empty:
+      'Belum ada postingan yang terbit. Jadwalkan atau terbitkan postingan pertamamu, lalu hasilnya akan muncul di sini.',
     state: 'published',
   },
   failed: {
     name: 'Gagal',
     title: 'Postingan gagal dalam 30 hari terakhir',
-    empty: 'Tidak ada postingan yang gagal dalam 30 hari terakhir.',
+    empty:
+      'Tidak ada postingan yang gagal dalam 30 hari terakhir. Kalau nanti ada yang gagal, kamu bisa memperbaikinya dari sini.',
   },
 };
 
@@ -390,7 +393,7 @@ export class PostsCommand implements TelegramBotCommandInterface {
       ...(post.releaseURL || '')
         .split(',')
         .filter((p) => p.startsWith('http'))
-        .map((p) => `Tautan: ${p}`),
+        .map((p) => `Tautan terbit: ${p}`),
       ...(error ? [`Kesalahan: ${error}`] : []),
       `Pratinjau: ${process.env.FRONTEND_URL}/p/${post.id}?share=true`,
     ].join('\n');

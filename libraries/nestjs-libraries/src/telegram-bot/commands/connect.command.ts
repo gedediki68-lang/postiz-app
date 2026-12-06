@@ -44,6 +44,44 @@ type FieldsState = {
   message?: number;
 };
 
+const fieldLabels: Record<string, string> = {
+  Service: 'Layanan',
+  Identifier: 'Nama pengguna atau email',
+  Password: 'Kata sandi',
+  'API key': 'API key',
+  'Domain URL': 'URL domain',
+  Username: 'Nama pengguna',
+  'Nostr private key': 'Kunci privat Nostr',
+  URL: 'URL',
+};
+
+const fieldExamples: Record<string, string> = {
+  service: 'https://bsky.social',
+  identifier: 'nama.pengguna',
+  password: 'contoh-kata-sandi',
+  apiKey: '0123456789abcdef',
+  domain: 'https://blogkamu.com',
+  username: 'namapengguna',
+  url: 'https://listmonk.example.com',
+};
+
+const fieldHints: Record<string, string> = {
+  'Application password, create in User->Profile':
+    'Pakai kata sandi aplikasi. Kamu bisa membuatnya di menu User > Profile.',
+};
+
+const providerToolTips: Record<string, string> = {
+  'We don’t currently support two-factor authentication. If it’s enabled on Bluesky, you’ll need to disable it.':
+    'Autentikasi dua langkah belum didukung. Kalau aktif di Bluesky, matikan dulu sementara.',
+  'Instagram must be business and connected to a Facebook page':
+    'Instagram harus berjenis bisnis dan terhubung ke halaman Facebook.',
+  'Schedule posts to forums': 'Untuk menjadwalkan postingan ke forum.',
+  'Make sure you private a HEX key of your Nostr private key, you can get it from websites like iris.to':
+    'Pastikan kamu memasukkan kunci privat Nostr dalam format HEX. Kamu bisa mendapatkannya dari situs seperti iris.to.',
+  'You will be logged in into your current account, if you would like a different account, change it first on X':
+    'Kamu akan masuk dengan akun yang sedang dipakai. Kalau mau memakai akun lain, ganti dulu akunnya di X.',
+};
+
 @Injectable()
 export class ConnectCommand implements TelegramBotCommandInterface {
   constructor(
@@ -162,8 +200,16 @@ export class ConnectCommand implements TelegramBotCommandInterface {
       await telegramBotClient.sendMessage(
         context.chatId,
         message.text
-          ? `Format ${field.label} yang kamu kirim belum benar. Coba kirim lagi ya, perhatikan contoh atau petunjuk di pesan sebelumnya. Ketik /cancel untuk batal.`
-          : `Kirim ${field.label} sebagai pesan teks ya. Ketik /cancel untuk batal.`
+          ? `Format ${this.fieldLabel(
+              field
+            )} yang kamu kirim belum benar. Coba kirim lagi dengan contoh ini: ${this.fieldExample(
+              field
+            )}. Ketik /cancel untuk batal.`
+          : `Kirim ${this.fieldLabel(
+              field
+            )} sebagai pesan teks ya. Contoh: ${this.fieldExample(
+              field
+            )}. Ketik /cancel untuk batal.`
       );
       return;
     }
@@ -180,6 +226,24 @@ export class ConnectCommand implements TelegramBotCommandInterface {
       (await this.providers()).find((p) => p.identifier === identifier)
         ?.customFields || []
     );
+  }
+
+  private fieldLabel(field: CustomField) {
+    return fieldLabels[field.label] || field.label;
+  }
+
+  private fieldExample(field: CustomField) {
+    return (
+      field.defaultValue || fieldExamples[field.key] || this.fieldLabel(field)
+    );
+  }
+
+  private fieldHint(hint: string) {
+    return fieldHints[hint] || hint;
+  }
+
+  private toolTip(toolTip: string) {
+    return providerToolTips[toolTip] || toolTip;
   }
 
   private async list(page: number) {
@@ -319,7 +383,7 @@ export class ConnectCommand implements TelegramBotCommandInterface {
         `Buka link ini di browser untuk menambahkan ${name}. Link berlaku satu jam:`,
         url,
         '',
-        ...(provider.toolTip ? [provider.toolTip, ''] : []),
+        ...(provider.toolTip ? [this.toolTip(provider.toolTip), ''] : []),
         'Setelah selesai masuk, akunnya akan muncul di /channels.',
       ].join('\n'),
       { disable_web_page_preview: true }
@@ -347,9 +411,15 @@ export class ConnectCommand implements TelegramBotCommandInterface {
           fields.length > 1
             ? `, langkah ${state.step + 1} dari ${fields.length}`
             : ''
-        }: kirim ${field.label}.`,
-        ...(field.hint ? [`${field.hint.replace(/\.$/, '')}.`] : []),
-        ...(!state.step && provider.toolTip ? [provider.toolTip] : []),
+        }: kirim ${this.fieldLabel(field)}. Contoh: ${this.fieldExample(
+          field
+        )}.`,
+        ...(field.hint
+          ? [`${this.fieldHint(field.hint).replace(/\.$/, '')}.`]
+          : []),
+        ...(!state.step && provider.toolTip
+          ? [this.toolTip(provider.toolTip)]
+          : []),
         ...(field.type === 'password'
           ? [
               'Tenang, pesan kamu langsung dihapus setelah dibaca, jadi tetap aman.',

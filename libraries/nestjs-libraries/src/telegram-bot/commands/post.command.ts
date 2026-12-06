@@ -20,6 +20,7 @@ import {
   sendLongMessage,
   textToHtml,
 } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.helpers';
+import { translateError } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.errors';
 import { PostsService } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.service';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
@@ -91,6 +92,10 @@ export class PostCommand implements TelegramBotCommandInterface {
 
     if (state.action === 'repeat') {
       return this.pickRepeat(context, message, state);
+    }
+
+    if (state.action === 'delay') {
+      return this.pickDelay(context, message, state);
     }
 
     return this.receive(context, message, state);
@@ -174,7 +179,11 @@ export class PostCommand implements TelegramBotCommandInterface {
       return;
     }
 
-    if (['text', 'clear', 'clearok', 'remove', 'removeok'].includes(action)) {
+    if (
+      ['text', 'clear', 'clearok', 'remove', 'removeok', 'delay'].includes(
+        action
+      )
+    ) {
       return this.changePart(context, draft, action, +id - 1);
     }
 
@@ -241,6 +250,27 @@ export class PostCommand implements TelegramBotCommandInterface {
       (action === 'update' && draft.group)
     ) {
       return this.publish(context, draft, action, undefined, true);
+    }
+
+    if (
+      action === 'publishok' &&
+      ['now', 'slot', 'time'].includes(id) &&
+      draft.group
+    ) {
+      const compact = /^\d{12}$/.test(extra || '') ? extra : '';
+      return this.publish(
+        context,
+        draft,
+        id as Publish,
+        compact
+          ? `${compact.slice(0, 4)}-${compact.slice(4, 6)}-${compact.slice(
+              6,
+              8
+            )}T${compact.slice(8, 10)}:${compact.slice(10, 12)}:00`
+          : undefined,
+        true,
+        true
+      );
     }
   }
 
@@ -350,7 +380,8 @@ export class PostCommand implements TelegramBotCommandInterface {
       message.video ||
       message.animation ||
       message.document;
-    const text = (message.text || message.caption || '').trim();
+    const raw = message.text || message.caption || '';
+    const text = raw.trim();
     if (!text && !file) {
       await telegramBotClient.sendMessage(
         context.chatId,
@@ -378,7 +409,7 @@ export class PostCommand implements TelegramBotCommandInterface {
         .catch((err) => {
           throw err instanceof HttpException && err.getStatus() < 500
             ? new HttpException(
-                `${err.message.replace(
+                `${translateError(err.message).replace(
                   /\.?$/,
                   '.'
                 )} Kirim foto (JPG, PNG, GIF, WebP) atau video MP4.`,
@@ -389,7 +420,20 @@ export class PostCommand implements TelegramBotCommandInterface {
       media = { id, path };
     }
 
-    await this.compose(context, state, text, media);
+    // entity offsets refer to the untrimmed text, so they shift by the
+    // whitespace the trim removes from the start (clipping handles the rest)
+    const entities = message.text ? message.entities : message.caption_entities;
+    const lead = raw.length - raw.trimStart().length;
+    await this.compose(
+      context,
+      state,
+      text,
+      media,
+      false,
+      lead
+        ? (entities || []).map((p) => ({ ...p, offset: p.offset - lead }))
+        : entities
+    );
   }
 
   private async compose(
@@ -397,7 +441,8 @@ export class PostCommand implements TelegramBotCommandInterface {
     state: Record<string, any>,
     text: string,
     media?: TelegramBotMedia,
-    fresh = false
+    fresh = false,
+    entities: TelegramBot.MessageEntity[] = []
   ) {
     const existing = await this.load(context);
     const draft = existing || (await this.create(context));
@@ -423,7 +468,7 @@ export class PostCommand implements TelegramBotCommandInterface {
     }
 
     if (text) {
-      const html = textToHtml(text);
+      const html = textToHtml(text, entities);
       const signature = index ? '' : await this.signature(context);
       part.content =
         signature &&
@@ -519,9 +564,22 @@ export class PostCommand implements TelegramBotCommandInterface {
       return;
     }
 
+    // the other channels of the same batch share the edit: their content is
+    // the same in practice, so the composer holds one copy and publish writes
+    // it back to every channel with that channel's own ids and settings
+    const batch =
+      !copy && post.group
+        ? await this._postsService
+            .getPostsByGroup(context.organization.id, post.group)
+            .catch((): null => null)
+        : null;
+    const siblings = (batch?.siblings || []).filter(
+      (p) => p?.integration && p.integration !== post.integration
+    );
+
     const draft: TelegramBotDraft = {
       organization: context.organization.id,
-      values: post.posts.map((p) => ({
+      values: post.posts.map((p, index) => ({
         ...(copy ? {} : { id: p.id }),
         content: /<p[\s>]/i.test(p.content || '')
           ? p.content
@@ -540,14 +598,27 @@ export class PostCommand implements TelegramBotCommandInterface {
               ? { thumbnailTimestamp: m.thumbnailTimestamp }
               : {}),
           })),
+        ...(copy || !p.delay ? {} : { delay: p.delay }),
+        // the row of every channel this part belongs to, so a part that is
+        // removed or added keeps the other channels' rows matched correctly
+        ...(copy
+          ? {}
+          : {
+              ids: Object.fromEntries(
+                [
+                  [post.integration, p.id],
+                  ...siblings.map((s) => [s.integration, s.posts[index]?.id]),
+                ].filter(([, id]) => id)
+              ),
+            }),
       })),
-      selected: [post.integration],
-      settings: {
-        [post.integration]: omit(post.settings || {}, [
-          '__type',
-          'automationId',
-        ]),
-      },
+      selected: [post.integration, ...siblings.map((p) => p.integration)],
+      settings: Object.fromEntries(
+        [post, ...siblings].map((p) => [
+          p.integration,
+          omit(p.settings || {}, ['__type', 'automationId']),
+        ])
+      ),
       tags: ((root as any).tags || []).map((p: any) => ({
         value: p.tag.name,
         label: p.tag.name,
@@ -585,6 +656,25 @@ export class PostCommand implements TelegramBotCommandInterface {
         `Kirim teks baru untuk bagian ${
           index + 1
         }. Contoh: Ini teks penggantinya. Ketik /cancel untuk batal.`
+      );
+      return;
+    }
+
+    if (action === 'delay') {
+      if (!index) {
+        return 'Bagian pertama terbit bersama postingan utama, jadi tidak bisa diberi jeda. Atur jeda untuk bagian berikutnya saja.';
+      }
+
+      await this._telegramBotService.setInput(context.chatId, this.name, {
+        action: 'delay',
+        index,
+        focus: await this.part(context),
+      });
+      await telegramBotClient.sendMessage(
+        context.chatId,
+        `Berapa menit jeda bagian ${
+          index + 1
+        } setelah bagian sebelumnya terbit? Ketik angka 0 sampai 43200 (0 berarti tanpa jeda). Contoh: 30. Ketik /cancel untuk batal.`
       );
       return;
     }
@@ -768,12 +858,49 @@ export class PostCommand implements TelegramBotCommandInterface {
     await this.render(context, draft, 'options', true);
   }
 
+  private async pickDelay(
+    context: TelegramBotContext,
+    message: TelegramBot.Message,
+    state: Record<string, any>
+  ) {
+    const draft = await this.load(context);
+    const index = +state.index || 0;
+    if (!draft || !draft.values[index]) {
+      await this.clearInput(context);
+      await telegramBotClient.sendMessage(
+        context.chatId,
+        'Postingan ini sudah tidak ada. Kirim teks, foto, atau video baru. Contoh teks: Diskon 20% sampai Minggu!'
+      );
+      return;
+    }
+
+    const text = (message.text || '').trim();
+    const minutes = /^\d{1,5}$/.test(text) ? +text : -1;
+    if (minutes < 0 || minutes > 43200) {
+      await telegramBotClient.sendMessage(
+        context.chatId,
+        'Ketik angka dari 0 sampai 43200 menit (0 berarti tanpa jeda). Contoh: 30. Ketik /cancel untuk batal.'
+      );
+      return;
+    }
+
+    if (minutes) {
+      (draft.values[index] as { delay?: number }).delay = minutes;
+    } else {
+      delete (draft.values[index] as { delay?: number }).delay;
+    }
+
+    await this.focus(context, +state.focus || 0);
+    await this.render(context, draft, 'parts', true);
+  }
+
   private async publish(
     context: TelegramBotContext,
     draft: TelegramBotDraft,
     action: Publish,
     picked: string | undefined,
-    inline: boolean
+    inline: boolean,
+    confirmed = false
   ) {
     const integrations = (await this.integrations(context)).filter((p) =>
       draft.selected.includes(p.id)
@@ -831,29 +958,49 @@ export class PostCommand implements TelegramBotCommandInterface {
         ? 'update'
         : 'schedule';
 
-    const value = draft.values.map((p) => {
-      const old = existing?.posts.find((o) => o.id === p.id);
+    // every channel of the batch keeps its own rows, group and settings: the
+    // parts match each channel's rows by the per-channel ids the draft
+    // carries, with the opened channel's id and the position as fallback
+    const batch = existing?.group
+      ? await this._postsService
+          .getPostsByGroup(context.organization.id, existing.group)
+          .catch((): null => null)
+      : null;
+    const chains = new Map(
+      [...(batch?.siblings || []), existing]
+        .filter((p) => p?.integration)
+        .map((p) => [p.integration, p] as const)
+    );
+
+    const posts = integrations.map((p) => {
+      const chain = chains.get(p.id);
+      const opened = !!existing && p.id === existing.integration;
       return {
-        ...(old ? { id: old.id } : {}),
-        content: p.content,
-        delay: old?.delay || 0,
-        image: p.media,
+        integration: { id: p.id },
+        group: chain?.group || makeId(10),
+        settings: {
+          ...providerSettingsDefaults(
+            this._integrationManager.getSocialIntegration(p.providerIdentifier),
+            draft.settings?.[p.id] || {}
+          ),
+          __type: p.providerIdentifier,
+        },
+        value: draft.values.map((v, index) => {
+          const own = (v as { ids?: Record<string, string> }).ids?.[p.id];
+          const old = own
+            ? chain?.posts.find((o) => o.id === own)
+            : opened
+            ? chain?.posts.find((o) => o.id === v.id)
+            : chain?.posts?.[index];
+          return {
+            ...(old ? { id: old.id } : {}),
+            content: v.content,
+            delay: (v as { delay?: number }).delay ?? old?.delay ?? 0,
+            image: v.media,
+          };
+        }),
       };
     });
-
-    const group = existing?.group || makeId(10);
-    const posts = integrations.map((p) => ({
-      integration: { id: p.id },
-      group,
-      settings: {
-        ...providerSettingsDefaults(
-          this._integrationManager.getSocialIntegration(p.providerIdentifier),
-          draft.settings?.[p.id] || {}
-        ),
-        __type: p.providerIdentifier,
-      },
-      value,
-    }));
 
     const errors = (
       await this._postsService.validatePosts(context.organization.id, posts)
@@ -866,9 +1013,9 @@ export class PostCommand implements TelegramBotCommandInterface {
           : type === 'draft'
           ? ''
           : !p.valid
-          ? p.settingsError || 'Perbaiki pengaturan akun ini'
+          ? translateError(p.settingsError || 'Perbaiki pengaturan akun ini')
           : p.errors !== true
-          ? p.errors
+          ? translateError(p.errors)
           : p.tooLong
           ? `Maksimal ${p.maximumCharacters} karakter. Kurangi teksnya.`
           : '',
@@ -909,11 +1056,52 @@ export class PostCommand implements TelegramBotCommandInterface {
       return;
     }
 
+    if (
+      !confirmed &&
+      state === 'PUBLISHED' &&
+      ['now', 'slot', 'time'].includes(action)
+    ) {
+      const compact =
+        action === 'time' ? dayjs.utc(date).format('YYYYMMDDHHmm') : '';
+      const text = 'Postingan ini sudah pernah terbit. Terbitkan lagi?';
+      const reply_markup = {
+        inline_keyboard: [
+          [
+            {
+              text: '✅ Ya',
+              callback_data: `${this.name}:publishok:${action}${
+                compact ? `:${compact}` : ''
+              }`,
+            },
+            { text: '❌ Batal', callback_data: `${this.name}:main` },
+          ],
+        ],
+      };
+      const edited =
+        draft.message &&
+        (await telegramBotClient
+          .editMessageText(text, {
+            chat_id: context.chatId,
+            message_id: draft.message,
+            reply_markup,
+          })
+          .then(() => true)
+          .catch(() => false));
+      if (!edited) {
+        await telegramBotClient.sendMessage(context.chatId, text, {
+          reply_markup,
+        });
+      }
+      return;
+    }
+
     const preference = context.organization.shortlink;
     const shortLink =
       preference !== 'NO' &&
       (preference === 'YES' || !!draft.shortLink) &&
-      this._shortLinkService.askShortLinkedin(value.map((p) => p.content));
+      this._shortLinkService.askShortLinkedin(
+        draft.values.map((p) => p.content)
+      );
 
     let body: Awaited<ReturnType<PostsService['mapTypeToPost']>>;
     try {
@@ -1127,6 +1315,9 @@ export class PostCommand implements TelegramBotCommandInterface {
           htmlToText(p.content, max) || '(belum ada teks)'
         }`,
         ...(p.media.length ? [`Media: ${p.media.length}`] : []),
+        ...(index && (p as { delay?: number }).delay
+          ? [`Jeda: ${this.delayText(p)} setelah bagian sebelumnya`]
+          : []),
       ]),
       '',
       this.cut(
@@ -1164,6 +1355,11 @@ export class PostCommand implements TelegramBotCommandInterface {
       return {
         lines: [
           'Kirim teks atau media baru untuk mengubah postingan, lalu tekan Perbarui. Contoh teks: Diskon 20% sampai Minggu!',
+          ...(draft.selected.length > 1
+            ? [
+                'Postingan ini terbit di beberapa akun sekaligus. Perubahan kamu berlaku untuk semuanya.',
+              ]
+            : []),
         ],
         inline_keyboard: [
           ...(integration
@@ -1281,28 +1477,41 @@ export class PostCommand implements TelegramBotCommandInterface {
         'Bagian kedua dan seterusnya akan terbit sebagai komentar atau utas. Pilih bagian yang mau kamu ubah.',
       ],
       inline_keyboard: [
-        ...draft.values.map((p, index) => [
-          {
-            text: `✏️ Teks ${index + 1}`,
-            callback_data: `${this.name}:text:${index + 1}`,
-          },
-          ...(p.media.length
-            ? [
-                {
-                  text: `🗑 Media ${index + 1}`,
-                  callback_data: `${this.name}:clear:${index + 1}`,
-                },
-              ]
-            : []),
-          ...(index
-            ? [
-                {
-                  text: `🗑 Bagian ${index + 1}`,
-                  callback_data: `${this.name}:remove:${index + 1}`,
-                },
-              ]
-            : []),
-        ]),
+        ...draft.values.flatMap((p, index) =>
+          chunk(
+            [
+              {
+                text: `✏️ Teks ${index + 1}`,
+                callback_data: `${this.name}:text:${index + 1}`,
+              },
+              ...(index
+                ? [
+                    {
+                      text: `⏱ Jeda ${index + 1}${this.delayLabel(p)}`,
+                      callback_data: `${this.name}:delay:${index + 1}`,
+                    },
+                  ]
+                : []),
+              ...(p.media.length
+                ? [
+                    {
+                      text: `🗑 Media ${index + 1}`,
+                      callback_data: `${this.name}:clear:${index + 1}`,
+                    },
+                  ]
+                : []),
+              ...(index
+                ? [
+                    {
+                      text: `🗑 Bagian ${index + 1}`,
+                      callback_data: `${this.name}:remove:${index + 1}`,
+                    },
+                  ]
+                : []),
+            ],
+            3
+          )
+        ),
         [
           ...(draft.values.length < MAX_PARTS
             ? [{ text: '➕ Tambah bagian', callback_data: `${this.name}:add` }]
@@ -1311,6 +1520,24 @@ export class PostCommand implements TelegramBotCommandInterface {
         ],
       ],
     };
+  }
+
+  private delayText(part: TelegramBotDraft['values'][number]) {
+    const delay = (part as { delay?: number }).delay || 0;
+    if (!delay) {
+      return '';
+    }
+
+    const hours = Math.floor(delay / 60);
+    const minutes = delay % 60;
+    return hours
+      ? `${hours} jam${minutes ? ` ${minutes} mnt` : ''}`
+      : `${delay} mnt`;
+  }
+
+  private delayLabel(part: TelegramBotDraft['values'][number]) {
+    const text = this.delayText(part);
+    return text ? ` (${text})` : '';
   }
 
   private settings(draft: TelegramBotDraft, all: Integration[]) {

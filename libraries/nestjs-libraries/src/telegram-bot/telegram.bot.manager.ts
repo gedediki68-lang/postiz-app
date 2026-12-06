@@ -14,6 +14,7 @@ import {
 import { TelegramBotService } from '@gitroom/nestjs-libraries/database/prisma/telegram-bot/telegram-bot.service';
 import { UsersService } from '@gitroom/nestjs-libraries/database/prisma/users/users.service';
 import { OrganizationService } from '@gitroom/nestjs-libraries/database/prisma/organizations/organization.service';
+import { translateError } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.errors';
 
 @Injectable()
 export class TelegramBotManager implements OnApplicationBootstrap {
@@ -143,7 +144,7 @@ export class TelegramBotManager implements OnApplicationBootstrap {
         .sendMessage(
           chatId,
           err instanceof HttpException && err.getStatus() < 500
-            ? err.message
+            ? translateError(err.message)
             : 'Ada yang tidak beres. Tunggu beberapa saat, lalu coba lagi ya.'
         )
         .catch(() => {});

@@ -17,6 +17,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate, ValidationError } from 'class-validator';
 import { Integration } from '@prisma/client';
 import { telegramBotClient } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.client';
+import { translateError } from '@gitroom/nestjs-libraries/telegram-bot/telegram.bot.errors';
 import {
   TelegramBotCommandInterface,
   TelegramBotContext,
@@ -94,6 +95,23 @@ type View = {
 };
 
 const pageSize = 8;
+
+// Fork-local parity patch for web-composer register(..., { value }) defaults
+// that cannot be inferred from DTO metadata. The proper upstream-shaped fix is
+// a provider-interface defaults hook, so generic composer code can ask each
+// provider for its defaults instead of keeping provider-specific values here.
+const providerWebDefaults: Record<string, Record<string, unknown>> = {
+  InstagramDto: {
+    collaborators: [],
+    is_trial_reel: false,
+  },
+  TikTokDto: {
+    comment: true,
+    // The web composer persists this UI-state flag even though TikTokDto does
+    // not model it; false matches the initial unchecked disclosure checkbox.
+    disclose: false,
+  },
+};
 
 @Injectable()
 export class SettingsCommand implements TelegramBotCommandInterface {
@@ -1471,7 +1489,15 @@ export class SettingsCommand implements TelegramBotCommandInterface {
   }
 
   private withDefaults(channel: Channel, settings: Record<string, any>) {
-    return providerSettingsDefaults(channel.provider, settings);
+    const values = providerSettingsDefaults(channel.provider, settings);
+    const overrides = providerWebDefaults[channel.provider?.dto?.name] || {};
+    for (const [key, value] of Object.entries(overrides)) {
+      if (get(settings, key) === undefined) {
+        set(values, key, cloneDeep(value));
+      }
+    }
+
+    return values;
   }
 
   private schemaAt(schema: Schema | undefined, path: Path) {
@@ -1806,9 +1832,11 @@ export class SettingsCommand implements TelegramBotCommandInterface {
     const parents = this.crumbs(
       error.path.slice(path.length, -1).map((p) => (/^\d+$/.test(p) ? +p : p))
     );
-    const text = error.message.toLowerCase().startsWith(property.toLowerCase())
-      ? error.message
-      : `${property}: ${error.message}`;
+    const text = translateError(
+      error.message.toLowerCase().startsWith(property.toLowerCase())
+        ? error.message
+        : `${property}: ${error.message}`
+    );
     return [...parents, text].join(' > ');
   }
 
