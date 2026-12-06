@@ -1461,6 +1461,12 @@ export class PostCommand implements TelegramBotCommandInterface {
               ],
             ]
           : []),
+        [
+          {
+            text: '📦 Simpan sebagai set',
+            callback_data: 'sets:save',
+          },
+        ],
         [{ text: '🔙 Kembali', callback_data: `${this.name}:main` }],
       ],
     };
